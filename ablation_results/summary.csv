@@ -1,0 +1,11 @@
+variant,change,questions,answerable,unanswerable,recall_hits,kept_answerable,rejected_unanswerable,correct_answerable,correct_total,generator_calls,input_tokens,output_tokens,estimated_cost_usd,wall_seconds
+B0,Naive RAG,60,46,14,16,46,0,14,26,60,122249,180,0.0184,15.47
+V1,Labelled table text,60,46,14,15,46,0,14,28,60,123437,182,0.0186,11.89
+V2,Section-aware chunking,60,46,14,12,46,0,12,25,60,64908,178,0.0098,13.5
+V3,Word tokenization,60,46,14,10,46,0,10,24,60,61055,179,0.0093,12.64
+V4,BM25+ scorer,60,46,14,11,46,0,11,24,60,66709,180,0.0101,12.37
+V5,Parsed metadata routing,60,46,14,33,46,0,33,46,60,71406,187,0.0108,11.21
+V6,Focused query terms,60,46,14,46,46,0,46,60,60,76265,202,0.0116,12.06
+V7,Per-company result interleaving,60,46,14,46,46,0,45,59,60,76330,207,0.0116,12.0
+V8,Evidence-based abstention,60,46,14,46,46,14,45,59,46,56532,166,0.0086,11.01
+V9,Compact fiscal-year rows (final),60,46,14,46,46,14,46,60,46,20436,158,0.0032,10.78

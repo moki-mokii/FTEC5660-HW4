@@ -33,6 +33,508 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+from collections.abc import Iterator
+from itertools import islice, zip_longest
+
+from bs4 import BeautifulSoup, Tag
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from rank_bm25 import BM25, BM25Plus
+
+
+def _html_text(element: Tag) -> str:
+    return " ".join(element.get_text().split())
+
+
+def _table_span(cell: Tag, attribute: str, remaining: int) -> int:
+    try:
+        size = int(cell.get(attribute, 1))
+    except (TypeError, ValueError):
+        return 1
+    return remaining if attribute == "rowspan" and size == 0 else max(1, min(size, remaining))
+
+
+def _table_grid(rows: list[Tag]) -> list[dict[int, str]]:
+    grid: list[dict[int, str]] = [{} for _ in rows]
+    group_remaining = [0] * len(rows)
+    group_end = len(rows)
+    for offset in range(len(rows) - 1, -1, -1):
+        if offset + 1 < len(rows) and rows[offset + 1].parent is not rows[offset].parent:
+            group_end = offset + 1
+        # Traverse spans only within their row group, including an explicit rowspan="0".
+        group_remaining[offset] = group_end - offset
+    for offset, row in enumerate(rows):
+        column = 0
+        for cell in row.find_all(("th", "td"), recursive=False):
+            while column in grid[offset]:
+                column += 1
+            width = _table_span(cell, "colspan", 1000)
+            height = _table_span(cell, "rowspan", group_remaining[offset])
+            value = _html_text(cell)
+            for expanded_row in grid[offset:offset + height]:
+                for position in range(column, column + width):
+                    expanded_row.setdefault(position, value)
+            column += width
+    return grid
+
+
+_REPORT_TITLES = (
+    ("annual_report", re.compile(r"\bannual\s+(?:financial\s+)?report\b", re.IGNORECASE)),
+    ("earnings_call", re.compile(r"\b(?:earnings|results)\s+(?:conference\s+)?call\b", re.IGNORECASE)),
+    ("research_report", re.compile(r"\b(?:results\s+review|(?:equity\s+)?research\s+(?:note|report))\b", re.IGNORECASE)),
+)
+_REPORT_BLOCKS = ("h1", "h2", "h3", "p", "li", "table")
+
+
+def _report_metadata(root: Tag, file_name: str) -> tuple[dict[str, Any], Tag]:
+    heading = root.find("h1")
+    if heading is None or not _html_text(heading):
+        raise ValueError(f"Missing company title in {file_name}")
+    company = _html_text(heading)
+
+    # Use the dated report title even if the publication date or forecasts name later years.
+    for title in (root.select_one(".subtitle"), heading.find_next("h2"), heading.find_next("p")):
+        if title is None:
+            continue
+        title_line, _, headline = _html_text(title).partition(":")
+        for doc_type, pattern in _REPORT_TITLES:
+            if not pattern.search(title_line):
+                continue
+            # A broker's headline after the colon may mention other years.
+            year = _fiscal_year(title_line) or _fiscal_year(headline)
+            if year is not None:
+                ticker = r"\s*\([^()]+\)$" if doc_type != "annual_report" else r"\s*\([^()]+:[^()]+\)$"
+                company = re.sub(ticker, "", company)
+                return {
+                    "source": file_name,
+                    "company": company,
+                    "fiscal_year": year,
+                    "doc_type": doc_type,
+                }, title
+    raise ValueError(f"Missing dated report title in {file_name}")
+
+
+def _report_blocks(container: Tag) -> Iterator[Tag]:
+    for child in container.find_all(recursive=False):
+        if child.name in _REPORT_BLOCKS or child.find(_REPORT_BLOCKS) is None:
+            yield child
+        else:
+            yield from _report_blocks(child)
+
+
+def _report_chunks(
+    text: str, headings: tuple[str, ...], metadata: dict[str, Any], *, table: bool = False
+) -> list[Document]:
+    if not text:
+        return []
+    prefix = "\n".join(heading for heading in headings if heading)
+    if len(prefix) > MAX_CHUNK_CHARS // 3:
+        text = f"{prefix}\n{text}"
+        prefix = ""
+    if prefix:
+        prefix += "\n"
+    available = MAX_CHUNK_CHARS - len(prefix)
+    if len(text) <= available:
+        parts = [text]
+    else:
+        splitter = RecursiveCharacterTextSplitter(
+            separators=["\n", " ", ""],
+            chunk_size=available,
+            chunk_overlap=0 if table else 100,
+        )
+        parts = splitter.split_text(text)
+    return [Document(page_content=prefix + part, metadata=metadata) for part in parts]
+
+
+def _retrieval_tokens(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.casefold())
+
+
+_RETRIEVAL_STOP_WORDS = frozenset(
+    "which company companies had has have was were what who how is are did does do at on as in the of and or for a an to "
+    "much more higher lower less larger smaller greater held hold report reported generate spend value usd hkd eur percent "
+    "millions million billions billion end date quarter year fiscal fy its it from by with s than between versus vs whose".split()
+)
+_DATE_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_DATE_DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
+_RETRIEVAL_DATE = re.compile(rf"\b(?:{_DATE_DAY} {_DATE_MONTH}|{_DATE_MONTH} {_DATE_DAY})\b")
+_RETRIEVAL_YEAR = re.compile(r"(?:fy)?(?:19|20)[0-9]{2}[ae]?")
+_RETRIEVAL_SYNONYMS = (
+    (re.compile(r"\b(?:head\s?counts?|staff count)\b"), "employees"),
+    (re.compile(r"\b(?:how many staff|number of staff)\b"), "employees"),
+    (re.compile(r"\bheadquartered\b"), "headquarters"),
+    (re.compile(r"\b(?:operating profit|profit from operations)\b"), "operating income"),
+    (re.compile(r"\bnet (?:earnings|profit)\b"), "net income"),
+    (re.compile(r"\bgross earnings\b"), "gross profit"),
+    (re.compile(r"\b(?:long term|non current) debt\b"), "long term borrowings"),
+    (re.compile(r"\b(?:shareholders?|stockholders?)(?: s)? equity\b"), "equity"),
+    (re.compile(r"\b(?:share|stock) buybacks?(?: program(?:me)?)?\b"), "share repurchase programme"),
+    (re.compile(r"\b(?:cfo|finance chief|led finance)\b"), "chief financial officer"),
+    (re.compile(r"\bceo\b"), "chief executive officer"),
+    (re.compile(r"\bsigned (?:the )?audit\b"), "independent auditor"),
+    (re.compile(r"\bexternal auditor\b"), "independent auditor"),
+)
+
+
+def _retrieval_query_terms(question: str, companies: list[str]) -> list[str]:
+    tokens = _retrieval_tokens(question)
+    text = " ".join(_retrieval_tokens(_QUERY_FY.sub(" ", question)))
+    names = sorted((" ".join(_retrieval_tokens(company)) for company in companies), key=len, reverse=True)
+    for name in names:
+        if name:
+            text = re.sub(rf"\b{re.escape(name)}\b", " ", text)
+    text = _RETRIEVAL_DATE.sub(" ", text)
+    for alias, metric in _RETRIEVAL_SYNONYMS:
+        text = alias.sub(metric, text)
+    if _QUERY_RATE.search(question):
+        text = re.sub(r"\brate\b", "rating", text)
+    return [
+        token for token in text.split()
+        if token not in _RETRIEVAL_STOP_WORDS and not _RETRIEVAL_YEAR.fullmatch(token)
+    ] or tokens
+
+
+def _retrieval_candidates(
+    documents: tuple[Document, ...], positions: list[int], doc_type: str, year: int | None
+) -> list[int]:
+    same_type = [i for i in positions if documents[i].metadata.get("doc_type") == doc_type]
+    if not same_type and doc_type != "annual_report" and any(documents[i].metadata.get("doc_type") for i in positions):
+        return []
+    if not same_type or year is None:
+        return same_type or positions
+    if doc_type == "annual_report":
+        # Annual tables can also contain the previous fiscal year.
+        return [
+            i for i in same_type if documents[i].metadata.get("fiscal_year") in (year, year + 1)
+        ]
+
+    # A call or research report can discuss fiscal periods other than its own reporting year.
+    period = re.compile(
+        rf"\b(?:(?:fy[\s-]*|fiscal(?:\s+year)?\s+){year}[ae]?|"
+        rf"{year}\s+(?:guidance|forecast|estimates?|outlook))\b",
+        re.IGNORECASE,
+    )
+    sources = {
+        documents[i].metadata.get("source") for i in same_type
+        if documents[i].metadata.get("fiscal_year") == year or period.search(documents[i].page_content)
+    }
+    return [i for i in same_type if documents[i].metadata.get("source") in sources]
+
+
+def _rank_positions(
+    documents: tuple[Document, ...], ranker: BM25, positions: list[int], terms: list[str], year: int | None
+) -> list[int]:
+    scores = ranker.get_batch_scores(terms, positions)
+    ranked = sorted(
+        zip(positions, scores, strict=True),
+        key=lambda match: (match[1], year is not None and documents[match[0]].metadata.get("fiscal_year") == year),
+        reverse=True,
+    )
+    return [position for position, _ in ranked]
+
+
+_EVIDENCE_FILLER = frozenset(
+    "announce announced city firm earn give gives gave set assigns disclose disclosed say said large many amount "
+    "according name number served serves signed employ employed".split()
+)
+_EVIDENCE_TYPE_CUES = {
+    "earnings_call": frozenset(
+        "call earnings results conference management guided guide guidance fourth q4 q3 q2 q1 first second third quarterly".split()
+    ),
+    "research_report": frozenset(
+        "forecast forecasts forecasted projected projects estimate estimates predict predictions review results investment note".split()
+    ),
+}
+_QUANTITY_QUERY = re.compile(
+    r"\b(?:how\s+(?:much|many|large)|in\s+(?:usd|hkd|eur|gbp|percent|millions|billions))\b", re.IGNORECASE
+)
+_UNDISCLOSED = re.compile(
+    r"\b(?:not|never)\s+(?:(?:separately|publicly|explicitly)\s+)?"
+    r"(?:disclos(?:e|es|ed)|report(?:s|ed)?|publish(?:es|ed)?|provid(?:e|es|ed)|available)\b",
+    re.IGNORECASE,
+)
+_EVIDENCE_YEAR = re.compile(r"(?<![\w,.])(?:fy\s*)?(?:19|20)[0-9]{2}[ae]?(?![\d\w,]|\.\d)")
+_EVIDENCE_NUMBER = re.compile(r"(?<![\w.])\d+(?:,\d{3})*(?:\.\d+)?(?![\w.])")
+_TABLE_YEAR = re.compile(r"(?<!\d)(?:19|20)[0-9]{2}(?!\d)")
+
+
+def _evidence_word(word: str) -> str:
+    if word in {"audited", "auditor", "auditors"}:
+        return "audit"
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith(("xes", "sses", "ches", "shes")):
+        return word[:-2]
+    if len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _dated_table_cells(line: str) -> Iterator[tuple[int, str]]:
+    for field in line.split(" | ")[1:]:
+        heading, colon, _ = field.partition(":")
+        period = _TABLE_YEAR.search(heading)
+        if colon and period:
+            yield int(period[0]), field
+
+
+def _has_numeric_evidence(line: str, year: int | None, require_period: bool) -> bool:
+    dated = list(_dated_table_cells(line)) if year is not None else []
+    if dated:
+        return any(period == year and _EVIDENCE_NUMBER.search(field.partition(":")[2]) for period, field in dated)
+    if require_period and not any(int(match[0]) == year for match in _TABLE_YEAR.finditer(line)):
+        return False
+    if any(_EVIDENCE_NUMBER.search(field.partition(":")[2]) for field in line.split(" | ")[1:]):
+        return True
+    text = _EVIDENCE_YEAR.sub(" ", _RETRIEVAL_DATE.sub(" ", line.casefold()))
+    text = re.sub(r"^\d+\.\s+", "", text)
+    return bool(_EVIDENCE_NUMBER.search(text))
+
+
+def _supports_retrieval(chunk: Document, terms: set[str], numeric: bool, year: int | None) -> bool:
+    words: set[str] = set()
+    has_value = False
+    prior_year = year is not None and chunk.metadata.get("doc_type") == "annual_report" and chunk.metadata.get("fiscal_year") != year
+    for line in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z])", chunk.page_content):
+        if _UNDISCLOSED.search(line):
+            continue
+        matching = terms.intersection(_evidence_word(word) for word in _retrieval_tokens(line))
+        words.update(matching)
+        if numeric and matching and not has_value:
+            has_value = _has_numeric_evidence(line, year, prior_year)
+
+    # A few incidental matches are weak evidence for a specific metric.
+    return len(words) * 5 >= len(terms) * 4 and (has_value or not numeric)
+
+
+def _compact_table_rows(lines: list[str], headings: tuple[str, ...], metadata: dict[str, Any]) -> Iterator[Document]:
+    for line in lines:
+        label = line.partition(" | ")[0]
+        for period, field in _dated_table_cells(line):
+            if _EVIDENCE_NUMBER.search(field.partition(":")[2]):
+                row_metadata = {**metadata, "table_period": period}
+                yield from _report_chunks(f"{label} | {field}", headings, row_metadata, table=True)
+
+
+def _direct_table_match(rows: list[Document], terms: set[str], year: int) -> Document | None:
+    matches: list[tuple[tuple[bool, int, bool], Document]] = []
+    for row in rows:
+        headings, _, line = row.page_content.rpartition("\n")
+        label, separator, _ = line.partition(" | ")
+        if not separator:
+            continue
+        label_terms = {_evidence_word(word) for word in _retrieval_tokens(label)} - _RETRIEVAL_STOP_WORDS
+        scoped_label = label_terms if "total" in terms else label_terms - {"total"}
+        if not scoped_label or not scoped_label <= terms:
+            continue
+        context_terms = {_evidence_word(word) for word in _retrieval_tokens(headings)}
+        if terms <= label_terms | context_terms:
+            matches.append(((row.metadata.get("fiscal_year") == year, len(scoped_label), label_terms == terms), row))
+    best = max(matches, key=lambda match: match[0], default=None)
+    return best[1] if best else None
+
+
+_QUERY_FY = re.compile(
+    r"\b(?:FY[\s-]*|fiscal(?:\s+year)?\s+)([0-9]{4})(?!\d)(?:\s*[-–—/]\s*([0-9]{4}|[0-9]{2})(?!\d))?",
+    re.IGNORECASE,
+)
+_QUERY_YEAR = re.compile(r"\b((?:19|20)[0-9]{2})\b")
+_QUERY_CALL = re.compile(
+    r"\b(?:(?:earnings|results)(?:[\s-]+conference)?|quarterly|(?:first|second|third|fourth)[\s-]+quarter|"
+    r"q[1-4](?:\s+fy\s*[0-9]{4})?)[\s-]+calls?\b",
+    re.IGNORECASE,
+)
+_QUERY_RESEARCH = re.compile(
+    r"\b(?:results[\s-]+reviews?|research\s+(?:reports?|notes?)|brokers?'\s+notes?|"
+    r"target\s+price|price\s+target|(?:investment|stock)\s+rating|(?:what|which)\s+rating\s+(?:does|did)|"
+    r"(?:broker(?:age)?|analyst)(?:'s)?\s+(?:rating|forecast))\b",
+    re.IGNORECASE,
+)
+_QUERY_FORECAST = re.compile(
+    r"\b(?:does|did)\s+(?P<source>[^,?!:]+?)\s+(?:forecast|project|estimate|predict)\s+for\b",
+    re.IGNORECASE,
+)
+_QUERY_RATE = re.compile(
+    r"\bhow\s+(?:does|did)\s+[^,?!:]+?\s+rate\s+(?!(?:change|rise|fall|increase|decrease|compare|move|differ)\b)",
+    re.IGNORECASE,
+)
+_QUERY_ATTRIBUTED_FORECAST = re.compile(
+    r"\baccording\s+to\s+(?P<source>[^,;?!]+)[,;][^?]*?\b(?:forecasts?|estimates?|projections?)\b",
+    re.IGNORECASE,
+)
+_QUERY_BROKER = re.compile(
+    r"\b(?:broker(?:age)?|analyst|research|securities|capital|advisory|advis[eo]rs?|partners)\b", re.IGNORECASE
+)
+_QUERY_TARGET = re.compile(
+    r"\b(?:for|(?:gives?|rates?|assigns?|covers?)(?:\s+to)?)\s+(?:the\s+(?:shares\s+of\s+)?)?", re.IGNORECASE
+)
+_QUERY_AUDIT_TARGET = re.compile(r"\b(?:audit(?:ed|s)?|auditor\s+(?:of|for))\s+", re.IGNORECASE)
+_QUERY_COMPARISON = re.compile(
+    r"(?:\bdid\b|\bwhose\b|\bwhich\s+(?:company|had|held|reported)\b|\b(?:compare|between|versus|vs)\b)",
+    re.IGNORECASE,
+)
+_COMPARISON_CHOICES = re.compile(r"\s+(?:or|versus|vs\.?)\s+", re.IGNORECASE)
+_QUERY_WORD = re.compile(r"[^\W\d_][^\W_]*(?:[-'][^\W_]+)*")
+_NAME_JOIN = re.compile(r"\s*(?:&\s*|(?:and|of|the|de|van|von)\s+)*", re.IGNORECASE)
+_QUERY_NON_NAMES = set(
+    "what which who how when where whose why in on at as for by from or and the a an both between compare versus vs "
+    "does did do is are was were has have had would could can should usd hkd eur gbp fy q1 q2 q3 q4 "
+    "january february march april may june july august september october november december "
+    "jan feb mar apr jun jul aug sep sept oct nov dec".split()
+)
+_QUERY_ROLE = re.compile(
+    r"\b(?:chief\s+(?:executive|financial|operating|technology|investment)\s+officer|CEO|CFO|COO|CTO)\b",
+    re.IGNORECASE,
+)
+_QUERY_POSSESSIVE = re.compile(r"\.?'(?:s\b|(?=\W|$))", re.IGNORECASE)
+_QUERY_NAME_END = re.compile(
+    r"[,;:?!]|\.?'(?:s\b|(?=\W|$))|\s+(?:according\s+to|as\s+(?:of|set|reported|estimated)|in|at|on|by|from|for)\b",
+    re.IGNORECASE,
+)
+_QUERY_NAME_FILLER = re.compile(r"^(?:it|its|they|their|a|an|the|fy\b|fy\d|fiscal\s+year)\b", re.IGNORECASE)
+_QUERY_COMPANY_PHRASES = (
+    re.compile(
+        r"\b(?:what\s+(?:was|were|is|are)|who\s+(?:was|is))\s+(?:the\s+value\s+of\s+)?(.+?)\.?'(?:s\b|(?=\W|$))",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:did|does)\s+(.+?)\s+(?:hold|report|generate|earn|spend|disclose|announce|have|post|employ)\b", re.IGNORECASE),
+    re.compile(r"\b(?:is|was)\s+(.+?)\s+(?:headquartered|based|incorporated)\b", re.IGNORECASE),
+    re.compile(r"\bled\s+finance\s+at\s+([^,;:?!]+)", re.IGNORECASE),
+)
+
+
+def _fiscal_year(text: str) -> int | None:
+    if match := _QUERY_FY.search(text):
+        first = int(match[1])
+        last = match[2]
+        if last is None:
+            return first
+        if len(last) == 4:
+            return int(last)
+        end = first // 100 * 100 + int(last)
+        return end if end >= first else end + 100
+    bare_year = _QUERY_YEAR.search(text)
+    return int(bare_year[1]) if bare_year else None
+
+
+def _query_names(text: str) -> list[tuple[str, int, int]]:
+    groups: list[tuple[int, int]] = []
+    for word in _QUERY_WORD.finditer(text):
+        name = re.sub(r"'s$", "", word.group(), flags=re.IGNORECASE)
+        if not name[0].isupper() or name.casefold() in _QUERY_NON_NAMES or _QUERY_FY.fullmatch(name):
+            continue
+        start, end = word.start(), word.start() + len(name)
+        if groups and _NAME_JOIN.fullmatch(text[groups[-1][1]:start]):
+            groups[-1] = (groups[-1][0], end)
+        else:
+            groups.append((start, end))
+    return [(text[start:end], start, end) for start, end in groups]
+
+
+def _question_target(question: str, cue: re.Pattern[str]) -> str:
+    fallback = ""
+    for match in cue.finditer(question):
+        phrase = _QUERY_NAME_END.split(question[match.end():], maxsplit=1)[0].strip(" .")
+        if not phrase or not phrase[0].isalpha() or _QUERY_NAME_FILLER.match(phrase) or _QUERY_FY.search(phrase):
+            continue
+        names = _query_names(phrase)
+        if names and names[0][1] == 0:
+            return names[0][0]
+        if not fallback and not names:
+            fallback = phrase
+    return fallback
+
+
+def _question_companies(question: str, doc_type: str) -> list[str]:
+    if _QUERY_COMPARISON.search(question):
+        _, colon, tail = question.rpartition(":")
+        lead = re.search(r"\b(?:between|compare)\s+", question, re.IGNORECASE)
+        choices = tail if colon else question[lead.end():] if lead else question
+        if lead and not colon:
+            choices = re.split(r"[,;]\s+(?=(?:which|who|what|did|had|held)\b)", choices, maxsplit=1, flags=re.IGNORECASE)[0]
+        options = _COMPARISON_CHOICES.split(choices)
+        if len(options) == 1 and (colon or lead):
+            options = re.split(r"\s+and\s+", choices, flags=re.IGNORECASE)
+        if len(options) > 1:
+            names = []
+            for option in options:
+                if found := _query_names(option):
+                    names.append(found[0][0])
+                elif colon or lead:
+                    names.append(_QUERY_NAME_END.split(option, maxsplit=1)[0].strip(" ."))
+            names = [name for name in names if name]
+            if len(names) > 1:
+                return names
+
+    if doc_type == "research_report":
+        # The subject of "does ... forecast" is the broker. Look for the target after the verb.
+        if target := _question_target(question, _QUERY_TARGET):
+            return [target]
+
+    names = _query_names(_QUERY_ROLE.sub(lambda match: " " * len(match.group()), question))
+    for name, _, end in names:
+        if _QUERY_POSSESSIVE.match(question, end):
+            return [name]
+    if _QUERY_AUDIT_TARGET.search(question):
+        if target := _question_target(question, _QUERY_AUDIT_TARGET):
+            return [target]
+    if names:
+        return [names[0][0]]
+
+    # These grammatical cues can identify an entity even when the question is lowercased.
+    for pattern in _QUERY_COMPANY_PHRASES:
+        if match := pattern.search(question):
+            return [match.group(1).strip()]
+    if target := _question_target(question, _QUERY_TARGET):
+        return [target]
+    return []
+
+
+def _chunk_report(file_name: str, html: str, *, compact_rows: bool) -> list[Document]:
+    soup = BeautifulSoup(html, "html.parser")
+    root = soup.body or soup
+    for element in root.select("nav, script, style, template"):
+        element.decompose()
+    for line_break in root.find_all("br"):
+        line_break.replace_with(" ")
+    metadata, title = _report_metadata(root, file_name)
+
+    chunks: list[Document] = []
+    paragraphs: list[str] = []
+    headings = ("", "")
+
+    def flush_prose() -> None:
+        chunks.extend(_report_chunks("\n".join(paragraphs), headings, metadata))
+        paragraphs.clear()
+
+    for block in _report_blocks(root):
+        if block.name == "table":
+            flush_prose()
+            lines = table_to_text(str(block)).splitlines()
+            caption = block.find("caption", recursive=False)
+            table_headings = headings
+            if caption and len(lines) > 1:
+                table_headings = (*headings, lines[0])
+                lines = lines[1:]
+            chunks.extend(_report_chunks("\n".join(lines), table_headings, metadata, table=True))
+            if compact_rows and metadata["doc_type"] == "annual_report":
+                chunks.extend(_compact_table_rows(lines, table_headings, metadata))
+            continue
+
+        text = _html_text(block)
+        if not text:
+            continue
+        if block.name in ("h2", "h3") and block is not title:
+            flush_prose()
+            headings = (text, "") if block.name == "h2" else (headings[0], text)
+        else:
+            paragraphs.append(text)
+
+    flush_prose()
+    return chunks
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -43,7 +545,53 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+    table = BeautifulSoup(table_html, "html.parser").find("table")
+    if table is None:
+        return ""
+    for line_break in table.find_all("br"):
+        line_break.replace_with(" ")
+
+    caption = table.find("caption", recursive=False)
+    lines = [_html_text(caption)] if caption else []
+    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table]
+    if not rows:
+        return "\n".join(lines)
+
+    thead = table.find("thead", recursive=False)
+    header_rows = [row for row in rows if row.parent is thead] if thead else []
+    if header_rows:
+        body_rows = [row for row in rows if row.parent is not thead]
+    else:
+        header_rows, body_rows = rows[:1], rows[1:]
+    headers: dict[int, list[str]] = {}
+    for row in _table_grid(header_rows):
+        for position, value in row.items():
+            labels = headers.setdefault(position, [])
+            if value and value not in labels:
+                labels.append(value)
+    for row, positions in zip(body_rows, _table_grid(body_rows), strict=True):
+        cells = row.find_all(("th", "td"), recursive=False)
+        if not cells:
+            continue
+        label = positions.get(0, "")
+        if len(cells) == 1 and _table_span(cells[0], "colspan", 1000) > 1:
+            if label:
+                lines.append(label)
+            continue
+        line = label
+        for column, value in sorted(positions.items()):
+            if not column or not value:
+                continue
+            header = " / ".join(headers.get(column, ()))
+            field = f"{header}: {value}" if header else value
+            if line != label and len(line) + len(field) + len(" | ") > MAX_LINE_CHARS:
+                lines.append(line)
+                line = label
+            line = f"{line} | {field}" if line else field
+        if line:
+            lines.append(line)
+
+    return "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +601,7 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+    return _chunk_report(file_name, html, compact_rows=True)
 
 
 def parse_query(question: str) -> dict:
@@ -62,7 +610,25 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+    question = unicodedata.normalize("NFKC", question).replace("’", "'")
+    doc_type = "annual_report"
+    if _QUERY_CALL.search(question):
+        doc_type = "earnings_call"
+    else:
+        forecast = _QUERY_FORECAST.search(question)
+        attributed = _QUERY_ATTRIBUTED_FORECAST.search(question)
+        if (
+            _QUERY_RESEARCH.search(question)
+            or _QUERY_RATE.search(question)
+            or (forecast and _QUERY_BROKER.search(forecast["source"]))
+            or (attributed and not _REPORT_TITLES[0][1].search(attributed["source"]))
+        ):
+            doc_type = "research_report"
+    return {
+        "companies": _question_companies(question, doc_type),
+        "fiscal_year": _fiscal_year(question),
+        "doc_type": doc_type,
+    }
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -71,7 +637,19 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+    documents = tuple(chunk for chunk in chunks if "table_period" not in chunk.metadata)
+    tokenized_chunks = [_retrieval_tokens(chunk.page_content) for chunk in documents]
+    ranker = BM25Plus(tokenized_chunks) if any(tokenized_chunks) else None
+    by_company: dict[str, list[int]] = {}
+    for position, chunk in enumerate(documents):
+        company = company_key(chunk.metadata.get("company", ""))
+        by_company.setdefault(company, []).append(position)
+    table_rows: dict[tuple[str, int], list[Document]] = {}
+    for chunk in chunks:
+        if (period := chunk.metadata.get("table_period")) is not None:
+            key = (company_key(chunk.metadata.get("company", "")), period)
+            table_rows.setdefault(key, []).append(chunk)
+    return documents, ranker, by_company, table_rows
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -80,7 +658,52 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+    documents, ranker, by_company, table_rows = index
+    if ranker is None or not question.strip():
+        return []
+
+    parsed = parse_query(question)
+    companies = dict.fromkeys(company_key(name) for name in parsed["companies"])
+    if any(company not in by_company for company in companies):
+        return []
+    pools = [by_company[company] for company in companies if company in by_company]
+    if not pools:
+        pools = [list(range(len(documents)))]
+    terms = _retrieval_query_terms(question, parsed["companies"])
+    year = parsed["fiscal_year"]
+    doc_type = parsed["doc_type"]
+    ignored = _EVIDENCE_FILLER | _EVIDENCE_TYPE_CUES.get(doc_type, frozenset())
+    evidence_terms = {_evidence_word(term) for term in terms if term not in ignored}
+    if not evidence_terms:
+        return []
+    numeric = bool(_QUANTITY_QUERY.search(question)) or len(companies) > 1
+    if numeric and doc_type == "annual_report" and year is not None and 0 < len(companies) <= MAX_RETRIEVED:
+        direct = [
+            row for company in companies
+            if (row := _direct_table_match(table_rows.get((company, year), []), evidence_terms, year)) is not None
+        ]
+        if len(direct) == len(companies):
+            return direct
+
+    ranked_pools: list[list[int]] = []
+    for pool in pools:
+        candidates = _retrieval_candidates(documents, pool, doc_type, year)
+        if not candidates:
+            return []
+        positions = _rank_positions(documents, ranker, candidates, terms, year)
+        support = next((
+            offset for offset, position in enumerate(positions)
+            if _supports_retrieval(documents[position], evidence_terms, numeric, year)
+        ), None)
+        if support is None:
+            return []
+        if support >= MAX_RETRIEVED // len(pools):
+            positions.insert(0, positions.pop(support))
+        ranked_pools.append(positions)
+
+    # Interleave company results so one side of a comparison cannot take all slots.
+    ranked_positions = (position for group in zip_longest(*ranked_pools) for position in group if position is not None)
+    return [documents[position] for position in islice(ranked_positions, MAX_RETRIEVED)]
 
 
 # =============================================================================
